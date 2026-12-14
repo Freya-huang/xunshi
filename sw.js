@@ -1,7 +1,7 @@
 'use strict';
 const ROOT=new URL(self.registration.scope);
 const PREFIX='xunshi-shell:'+ROOT.pathname+':';
-const CACHE=PREFIX+'175492d27e6b';
+const CACHE=PREFIX+'736926068871';
 const HOME=new URL('index.html',ROOT).href;
 const ASSETS=['manifest.webmanifest','icon-192.png','icon-512.png'].map(path=>new URL(path,ROOT).href);
 self.addEventListener('install',event=>{

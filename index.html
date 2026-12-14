@@ -107,6 +107,13 @@ main{max-width:1040px;margin:auto;padding:clamp(.85rem,4vw,1.8rem) clamp(.85rem,
 .smeta{display:flex;justify-content:space-between;align-items:center;gap:.4rem;margin-bottom:.45rem;font-size:.88rem}
 .smeta span{font-variant-numeric:tabular-nums}
 .question{background:linear-gradient(145deg,#fff9e9,#f6ecd5);padding:clamp(1rem,4vw,2rem);margin:.8rem 0;touch-action:pan-y;overflow-wrap:anywhere}
+.question.marking{touch-action:auto}
+.marking [data-mark-block]{-webkit-user-select:text;user-select:text}
+.marker-yellow{--marker:#ffec86}
+.marker-green{--marker:#bde9af}
+.marker-pink{--marker:#ffc6d9}
+mark[data-mark-run]{background:linear-gradient(transparent 19%,var(--marker) 19%,var(--marker) 93%,transparent 93%);color:inherit}
+.marking mark[data-mark-run]{cursor:pointer}
 .question h1{font-size:clamp(1.55rem,5.4vw,2.3rem);line-height:1.4;margin:.43rem 0 .78rem}
 .flip-top{cursor:pointer}
 .hintbox{margin:.65rem 0;padding:.62rem .72rem;border:1px solid #dac899;background:#fff6df;border-radius:.48rem}
@@ -125,11 +132,16 @@ select{border:1px solid var(--line);border-radius:.45rem;background:#fff9ec;padd
 .studybar{position:fixed;z-index:5;bottom:0;left:0;right:0;padding:.6rem max(.75rem,calc((100vw - 690px)/2)) calc(.6rem + var(--safe));background:#f7eed9;border-top:1px solid #baa77e;box-shadow:0 -5px 18px #3e2a111b}
 .studybar .actions,.rate{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.38rem}
 .studybar .actions{grid-template-columns:1fr 1.75fr}
+.studybar .rate{grid-template-columns:repeat(4,minmax(0,1fr))}
 .studybar button{min-height:49px;padding:.35rem}
 .rate button[data-grade="again"]{color:var(--rust);background:#fae8d9;border-color:#d9ae95}
 .rate button[data-grade="hard"]{color:#6d481b;background:#fbefca;border-color:#d6bc7b}
 body.in-session .nav{display:none}
 body.in-session main{padding-bottom:calc(6rem + var(--safe))}
+.markbar p{margin-bottom:.28rem}
+.mark-actions{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:.24rem}
+.mark-actions button[class*="marker-"]{background:var(--marker);color:#283326}
+body.in-session:has(.markbar) main{padding-bottom:calc(7.5rem + var(--safe))}
 .topic-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.68rem}
 .topic-grid button{display:block;text-align:left;padding:.85rem}
 .topic-grid p{margin-top:.31rem}
@@ -298,6 +310,7 @@ const RATING = ['again','hard','known'];
 const DAY_FIELDS = ['a','n','r','w','qa','qr','s'];
 const MODES={today:'今日探索',timed:'碎片学习',chapter:'章节探索',chapterRandom:'章节随机抽背',weak:'薄弱题强化',random:'全书随机抽背',single:'单题背诵'};
 const MAX_QUEUE = CARDS.length * (PHASES.length + 2);
+const MARK_COLORS={yellow:'标黄',green:'标绿',pink:'标粉'};
 const $ = selector => document.querySelector(selector);
 const html = value => String(value ?? '').replace(/[&<>"']/g, letter => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[letter]));
 const pct = (n,total) => total ? Math.round(n * 100 / total) : 0;
@@ -307,7 +320,7 @@ const formatDay = (day,full = false) => new Intl.DateTimeFormat('zh-CN',{
   ...(full ? {year:'numeric'} : {}),month:'numeric',day:'numeric',timeZone:'UTC'
 }).format(day * MS_DAY);
 const blankDay = () => Object.fromEntries(DAY_FIELDS.map(k=>[k,0]));
-const blank = () => ({cards:{}, days:{}, errors:{}, voice:{rate:1,loop:false}, resume:null});
+const blank = () => ({cards:{}, days:{}, errors:{}, voice:{rate:1,loop:false}, resume:null, marks:{}});
 const inRange = (value,min,max) => Number.isInteger(value) && value >= min && value <= max;
 const record = id => state.cards[id];
 const dayStats = (day = dayNumber()) => state.days[day] || blankDay();
@@ -317,6 +330,55 @@ const dateDue = entry => currentStep(entry) === undefined ? Infinity : entry.sta
 const isMastered = entry => Boolean(entry && entry.done.length === PHASES.length && !entry.weak);
 const quizId = (topic,index) => topic + ':' + index;
 const validQuestions = new Set(TOPICS.flatMap((t,ti)=>t.prompts.map((_,pi)=>quizId(ti,pi))));
+function cardBlocks(card) {
+  const blocks={'mnemonic':[card.mnemonic,0],'original-title':[card.rawTitle,card.rawTitle.length]};
+  card.points.forEach(([group,cue,point],i)=>{
+    if(group) blocks['g'+i]=[group,0];
+    blocks['p'+i]=[cue+' · '+point,cue.length];
+  });
+  card.raw.forEach((text,i)=>{blocks['r'+i]=[text,0];});
+  if(card.supplement) blocks.supplement=[card.supplement,0];
+  return blocks;
+}
+const MARK_BLOCKS=new Map(CARDS.map(q=>[q.id,cardBlocks(q)]));
+function normalizedMarks(text,runs) {
+  const ordered=runs.filter(([start,end])=>start<end).sort((a,b)=>a[0]-b[0]);
+  const merged=[];
+  for (const [start,end,color] of ordered) {
+    const prev=merged[merged.length-1];
+    if(prev&&start<prev[1]) continue;
+    if(prev&&prev[1]===start&&prev[2]===color) {
+      prev[1]=end;
+      prev[3]=text.slice(prev[0],end);
+    } else merged.push([start,end,color,text.slice(start,end)]);
+  }
+  return merged;
+}
+function readMarks(saved) {
+  const clean={};
+  if(!saved||typeof saved!=='object'||Array.isArray(saved)) return clean;
+  for(const [id,blocks] of MARK_BLOCKS) {
+    const card=saved[id];
+    if(!card||typeof card!=='object') continue;
+    for(const [key,[text]] of Object.entries(blocks)) {
+      if(!Array.isArray(card[key])||card[key].length>text.length) continue;
+      const valid=[];
+      for(const run of card[key]) {
+        if(!Array.isArray(run)||run.length!==4) continue;
+        const [start,end,color,quote]=run;
+        if(typeof color!=='string'||!Object.hasOwn(MARK_COLORS,color)||typeof quote!=='string'||!quote.trim()||quote.length>text.length) continue;
+        if(inRange(start,0,text.length-1)&&inRange(end,start+1,text.length)&&text.slice(start,end)===quote) valid.push(run);
+        else {
+          const index=text.indexOf(quote);
+          if(index>=0&&index===text.lastIndexOf(quote)) valid.push([index,index+quote.length,color,quote]);
+        }
+      }
+      const runs=normalizedMarks(text,valid);
+      if(runs.length) (clean[id]||={})[key]=runs;
+    }
+  }
+  return clean;
+}
 function readBookmark(saved) {
   const cardIds = ids => Array.isArray(ids) && ids.length <= MAX_QUEUE && ids.every(id=>BY_ID.has(id));
   if (!saved || typeof saved.mode!=='string' || !Object.hasOwn(MODES,saved.mode) || !cardIds(saved.ids) || !inRange(saved.index,0,saved.ids.length-1)
@@ -356,6 +418,7 @@ function cleanData(source) {
   if ([.8,1,1.2].includes(source.voice?.rate)) clean.voice.rate=source.voice.rate;
   clean.voice.loop=source.voice?.loop===true;
   clean.resume=readBookmark(source.resume);
+  clean.marks=readMarks(source.marks);
   return clean;
 }
 let storageOK=true;
@@ -426,6 +489,7 @@ const tag = (value,kind='') => '<span class="tag '+kind+'">'+html(value)+'</span
 const header = (title,description='') => '<div class="page-head"><h1>'+html(title)+'</h1>'+(description?'<p class="sub">'+html(description)+'</p>':'')+'</div>';
 const back = (label,target) => '<div class="navline">'+button(label,'data-nav="'+target+'"','quiet')+'</div>';
 let view='home', detail=0, session=null, quiz=null, toastTimer=0, pendingImport=null;
+let markMode=false, markSelection=null;
 let lastTick=performance.now(), idleAt=performance.now(), visibleSeconds=0, previousDay=dayNumber();
 function showToast(text) {
   $('#toast').textContent=text;
@@ -502,6 +566,11 @@ function weakPage() {
       return '<li><button type="button" data-quiz-one="'+id+'"><span>'+html(TOPICS[ti].prompts[pi][1])+'</span>'+tag('错 '+state.errors[id].count+' 次','warn')+'</button></li>';
     }).join('')+'</ul>':'<p class="muted">还没有待纠正的辨析题。</p>')+'</section></div>';
 }
+function marksPanel() {
+  const marked=CARDS.filter(q=>state.marks[q.id]);
+  return '<section class="panel"><div class="section-title"><h2>我的重点</h2>'+tag(marked.length+' 题')+'</div>'+
+    (marked.length?questionList(marked):'<p class="small muted">翻看答案后，点「划重点」就能给文字加荧光标记。</p>')+'</section>';
+}
 function duration(seconds) {
   if (seconds<60) return seconds+' 秒';
   const mins=Math.floor(seconds/60);
@@ -519,7 +588,8 @@ function statsPage() {
     '<p>前台练习 '+duration(totals.s)+' · 辨析 '+totals.qr+' / '+totals.qa+' 正确 · 薄弱转熟 '+totals.w+' 次</p>'+
     '<p class="small muted">最近七天的评分与作答次数</p><div class="daygrid" aria-label="最近七天练习次数">'+
     Array.from({length:7},(_,i)=>{const d=today-6+i,s=dayStats(d);return '<div><span>'+html(formatDay(d))+'</span><strong>'+(s.a+s.qa)+'</strong></div>';}).join('')+'</div></section>'+
-    '<section class="panel"><h2>数据备份</h2><p class="small muted" style="margin:.4rem 0">'+(storageOK?'进度自动保存在这个浏览器。换设备、移动文件或清理浏览器数据前，可导出备份。':'当前浏览器本地保存未能确认，请导出备份。')+'</p>'+
+    marksPanel()+
+    '<section class="panel"><h2>数据备份</h2><p class="small muted" style="margin:.4rem 0">'+(storageOK?'进度与荧光标记自动保存在这个浏览器。换设备、移动文件或清理浏览器数据前，可导出备份。':'当前浏览器本地保存未能确认，请导出备份。')+'</p>'+
     '<div class="actions">'+button('导出 JSON','data-export')+button('导入 JSON','data-import')+'</div></section>'+
     '<section class="panel"><h2>资料与复习规则</h2><p class="small muted" style="margin-top:.45rem">《史纲.docx》目录 37 题，正文 10 章 39 题。两道正文增补题已收录，第 2 题另含你提供的两段补充。</p>'+
     '<details><summary>查看复习如何安排</summary><div class="raw"><p>第一次评分当天为起点，随后安排当天强化及第 1、2、3、7 天的复习。每次选“记住”完成一个已到期阶段。错过的阶段留在队列，按先后补做；后续日期始终以首次学习为基准。</p><p>选“不会”或“模糊”会加入薄弱题，本轮可再见一次。记住后退出薄弱题库。掌握后的题再次忘记，也会回到薄弱队列。</p><p>学习时间取卡片或辨析的前台练习时间，页面后台或连续 90 秒无活动时暂停计时。</p></div></details></section></div>';
@@ -578,6 +648,7 @@ function resumeStudy() {
 function leaveActive() {
   if(!flushSeconds() && session && !session.finished) persist();
   stopSpeech();
+  clearMarkMode();
   session=null;
   quiz=null;
 }
@@ -591,6 +662,33 @@ function cardMeta(q) {
   if(next===today) return '到期待复习 · '+stage(currentStep(entry));
   return (entry.weak?'薄弱强化 · ':'下一阶段 · ')+stage(currentStep(entry))+' · '+formatDay(next);
 }
+function renderMarkText(q,key) {
+  const [text,boldEnd]=MARK_BLOCKS.get(q.id)[key];
+  const paint=(start,end)=>{
+    if(start>=end) return '';
+    if(start>=boldEnd) return html(text.slice(start,end));
+    return '<strong>'+html(text.slice(start,Math.min(end,boldEnd)))+'</strong>'+html(text.slice(Math.min(end,boldEnd),end));
+  };
+  const marks=state.marks[q.id]?.[key]||[];
+  let out='', offset=0;
+  for(const [start,end,color] of marks) {
+    out+=paint(offset,start)+'<mark class="marker-'+color+'" data-mark-run="'+start+'" data-mark-end="'+end+'">'+paint(start,end)+'</mark>';
+    offset=end;
+  }
+  return out+paint(offset,text.length);
+}
+function markText(q,key,tagName='span',className='') {
+  return '<'+tagName+' data-mark-block="'+key+'"'+(className?' class="'+className+'"':'')+'>'+renderMarkText(q,key)+'</'+tagName+'>';
+}
+function markToolbar() {
+  return '<div class="markbar" role="group" aria-label="划重点"><p class="small muted">长按或拖选文字，再点颜色。点已有标记可选中擦除。</p>'+
+    '<div class="mark-actions">'+Object.entries(MARK_COLORS).map(([color,label])=>button(label,'data-mark-color="'+color+'"','marker-'+color)).join('')+
+    button('擦除','data-mark-color="erase"')+button('完成','data-mark-done','primary')+'</div></div>';
+}
+function scoreToolbar() {
+  return '<div class="rate">'+button('不会','data-grade="again"')+button('模糊','data-grade="hard"')+
+    button('记住','data-grade="known"','primary')+button('划重点','data-mark-open','quiet')+'</div>';
+}
 function studyPage() {
   const s=session;
   if(s.finished) return '<section class="session panel">'+header('本轮探索完成',s.limit&&s.elapsed>=s.limit?'设定的时间已到，已完成的进度已记录。':'本轮评分已记录。')+
@@ -600,25 +698,106 @@ function studyPage() {
   const related=TOPICS.map((topic,i)=>[topic,i]).filter(([topic])=>topic.rows.some(([id])=>id===q.id));
   return '<div class="session"><div class="smeta">'+button('暂停','data-nav="home"','quiet')+'<span>'+html(MODES[s.mode])+' · '+(s.index+1)+' / '+s.ids.length+'</span>'+
     (s.limit?'<span id="remaining" aria-label="剩余时间">'+remainingText(s)+'</span>':'')+'</div>'+
-    progress(s.index,s.ids.length)+'<article class="question" id="cardSurface"><div class="flip-top" data-flip-head>'+
+    progress(s.index,s.ids.length)+'<article class="question'+(markMode?' marking':'')+'" id="cardSurface"><div class="flip-top" data-flip-head>'+
     '<div class="row"><p class="eyebrow">第 '+q.chapter+' 章</p>'+tag(q.extra?'正文增补':q.note?'资料说明':q.short)+'</div>'+
     '<h1 id="prompt">'+html(q.title)+'</h1><p class="small muted">'+html(cardMeta(q))+'</p></div>'+
     (!s.answer?'<p class="small muted" style="margin-top:.65rem">先在心里回忆，再点卡片或「翻看答案」。</p>':'')+
-    (s.hint||s.answer?'<div class="hintbox"><b>记忆口诀</b><p>'+html(q.mnemonic)+'</p></div>':'')+
-    (s.answer?'<h2>核心得分点</h2><ol class="points">'+q.points.map(([group,cue,point])=>'<li>'+
-      (group?'<span class="group">'+html(group)+'</span>':'')+'<strong>'+html(cue)+'</strong> · '+html(point)+'</li>').join('')+'</ol>'+
+    (s.hint||s.answer?'<div class="hintbox"><b>记忆口诀</b>'+markText(q,'mnemonic','p')+'</div>':'')+
+    (s.answer?'<h2>核心得分点</h2><ol class="points">'+q.points.map(([group],i)=>'<li>'+
+      (group?markText(q,'g'+i,'span','group'):'')+markText(q,'p'+i)+'</li>').join('')+'</ol>'+
       (q.note?'<p class="notice">'+html(q.note)+'</p>':'')+
-      '<details><summary>展开 Word 原文</summary><div class="raw"><p><strong>'+html(q.rawTitle)+'</strong></p>'+
-      q.raw.map(p=>'<p>'+html(p)+'</p>').join('')+'</div></details>'+
-      (q.supplement?'<details><summary>展开第 2 题补充原文</summary><div class="raw"><p>'+html(q.supplement)+'</p></div></details>':'')+
+      '<details><summary>展开 Word 原文</summary><div class="raw">'+markText(q,'original-title','p')+
+      q.raw.map((_,i)=>markText(q,'r'+i,'p')).join('')+'</div></details>'+
+      (q.supplement?'<details><summary>展开第 2 题补充原文</summary><div class="raw">'+markText(q,'supplement','p')+'</div></details>':'')+
       (related.length?'<details><summary>关联辨析</summary><div class="actions">'+related.map(([topic,i])=>button(topic.name,'data-topic="'+i+'"')).join('')+'</div></details>':''):'')+
     '</article><div class="speech" aria-label="语音朗读">'+button('朗读题目与答案','data-speak')+button('停止','data-stop')+
     '<label class="small">语速 <select id="rateVoice" aria-label="朗读语速">'+[.8,1,1.2].map(r=>'<option value="'+r+'"'+(state.voice.rate===r?' selected':'')+'>'+r+'×</option>').join('')+
     '</select></label><label class="small"><input id="loopVoice" type="checkbox" '+(state.voice.loop?'checked':'')+'>循环</label></div>'+
     '<p class="small muted">翻面后左滑选“不会”、右滑选“记住”。</p></div>'+
-    '<div class="studybar" aria-label="背诵操作">'+(s.answer?'<div class="rate">'+button('不会','data-grade="again"')+
-      button('模糊','data-grade="hard"')+button('记住','data-grade="known"','primary')+'</div>':
+    '<div class="studybar" aria-label="背诵操作">'+(markMode?markToolbar():s.answer?scoreToolbar():
       '<div class="actions">'+button(s.hint?'收起提示':'提示','data-hint aria-pressed="'+s.hint+'"')+button('翻看答案','data-flip','primary')+'</div>')+'</div>';
+}
+function clearMarkMode() {
+  if(markMode) window.getSelection()?.removeAllRanges();
+  markMode=false;
+  markSelection=null;
+}
+function switchMarkMode(open) {
+  if(!activeCard()||!session.answer) return;
+  clearMarkMode();
+  markMode=open;
+  const surface=$('#cardSurface');
+  surface.classList.toggle('marking',open);
+  $('.studybar').innerHTML=open?markToolbar():scoreToolbar();
+  $('[data-mark-'+(open?'color':'open')+']')?.focus({preventScroll:true});
+}
+function captureMarkSelection() {
+  const q=activeCard(), selection=window.getSelection();
+  if(!markMode||!q||!selection||selection.isCollapsed||!selection.rangeCount) return null;
+  const range=selection.getRangeAt(0);
+  const containing=node=>(node.nodeType===1?node:node.parentElement)?.closest('[data-mark-block]');
+  const first=containing(range.startContainer), last=containing(range.endContainer);
+  const blocks=[...$('#cardSurface').querySelectorAll('[data-mark-block]')].filter(block=>!block.closest('details:not([open])'));
+  const left=blocks.indexOf(first), right=blocks.indexOf(last);
+  if(left<0||right<left) return null;
+  const offset=(block,node,charIndex)=>{
+    const preceding=document.createRange();
+    preceding.selectNodeContents(block);
+    preceding.setEnd(node,charIndex);
+    return preceding.toString().length;
+  };
+  const parts=blocks.slice(left,right+1).flatMap(block=>{
+    const key=block.dataset.markBlock, [value]=MARK_BLOCKS.get(q.id)[key];
+    const start=block===first?offset(block,range.startContainer,range.startOffset):0;
+    const end=block===last?offset(block,range.endContainer,range.endOffset):value.length;
+    return value.slice(start,end).trim() ? [{key,start,end}] : [];
+  });
+  return parts.length ? {id:q.id,parts} : null;
+}
+function changeMarkRuns(text,runs,start,end,color) {
+  const remaining=[];
+  for(const [a,b,oldColor] of runs) {
+    if(a<start) remaining.push([a,Math.min(b,start),oldColor]);
+    if(b>end) remaining.push([Math.max(a,end),b,oldColor]);
+  }
+  if(color!=='erase') remaining.push([start,end,color]);
+  return normalizedMarks(text,remaining);
+}
+function changeMarks(color) {
+  const q=activeCard(), saved=captureMarkSelection()||markSelection;
+  if(!markMode||!q||!saved||saved.id!==q.id) {showToast('先长按或拖选一段文字。');return;}
+  const card=state.marks[q.id]||{};
+  let changed=false;
+  for(const {key,start,end} of saved.parts) {
+    const [text]=MARK_BLOCKS.get(q.id)[key];
+    const oldRuns=card[key]||[];
+    const runs=changeMarkRuns(text,oldRuns,start,end,color);
+    if(JSON.stringify(runs)!==JSON.stringify(oldRuns)) changed=true;
+    if(runs.length) card[key]=runs;
+    else delete card[key];
+    if(Object.keys(card).length) state.marks[q.id]=card;
+    else delete state.marks[q.id];
+    const block=$('#cardSurface [data-mark-block="'+key+'"]');
+    if(block) block.innerHTML=renderMarkText(q,key);
+  }
+  markSelection=null;
+  window.getSelection()?.removeAllRanges();
+  if(changed) persist();
+  showToast(changed?(color==='erase'?'已擦除所选标记。':'已保存荧光标记。'):(color==='erase'?'所选文字没有荧光标记。':'所选文字已是这个颜色。'));
+}
+function pickExistingMark(element) {
+  const q=activeCard();
+  const block=element.closest('[data-mark-block]');
+  if(!q||!block) return;
+  const {markRun,markEnd}=element.dataset;
+  markSelection={id:q.id,parts:[{key:block.dataset.markBlock,start:Number(markRun),end:Number(markEnd)}]};
+  const selection=window.getSelection();
+  if(selection) {
+    const range=document.createRange();
+    range.selectNodeContents(element);
+    selection.removeAllRanges();
+    selection.addRange(range);
+  }
 }
 function reveal() {
   if(!activeCard()||session.answer) return;
@@ -630,7 +809,7 @@ function reveal() {
 }
 function rateCard(rating) {
   const q=activeCard();
-  if(!q||!session.answer||!RATING.includes(rating)) return;
+  if(!q||!session.answer||markMode||!RATING.includes(rating)) return;
   const today=dayNumber();
   const result=gradeEntry(record(q.id),rating,today);
   state.cards[q.id]=result.entry;
@@ -657,6 +836,7 @@ function rateCard(rating) {
 function finishStudy() {
   if(!session || session.finished) return;
   session.finished=true;
+  clearMarkMode();
   if(!flushSeconds()) persist();
   stopSpeech();
   render({focus:true,top:true});
@@ -816,6 +996,8 @@ document.addEventListener('click',event=>{
   const control=event.target.closest('button');
   idleAt=performance.now();
   if(!control) {
+    const existing=event.target.closest('[data-mark-run]');
+    if(markMode&&existing&&!captureMarkSelection()) pickExistingMark(existing);
     if(event.target.closest('[data-flip-head]') && !window.getSelection()?.toString()) reveal();
     return;
   }
@@ -828,6 +1010,9 @@ document.addEventListener('click',event=>{
   else if(data.time) startStudy('timed',Number(data.time));
   else if(data.single) startStudy('single',Number(data.single));
   else if(data.grade) rateCard(data.grade);
+  else if('markOpen' in data) switchMarkMode(true);
+  else if('markDone' in data) switchMarkMode(false);
+  else if(data.markColor) changeMarks(data.markColor);
   else if('hint' in data && activeCard()) {
     session.hint=!session.hint;persist();render();$('[data-hint]')?.focus({preventScroll:true});
   }
@@ -852,7 +1037,7 @@ document.addEventListener('change',event=>{
 let swipeStart=null;
 document.addEventListener('touchstart',e=>{
   idleAt=performance.now();
-  if(e.touches.length!==1||!activeCard()||!e.target.closest('#cardSurface')||e.target.closest('button,summary,details')) {swipeStart=null;return;}
+  if(markMode||e.touches.length!==1||!activeCard()||!e.target.closest('#cardSurface')||e.target.closest('button,summary,details')) {swipeStart=null;return;}
   const t=e.touches[0];
   swipeStart={x:t.clientX,y:t.clientY,t:performance.now(),id:t.identifier};
 },{passive:true});
@@ -873,13 +1058,29 @@ document.addEventListener('keydown',e=>{
   if(e.defaultPrevented||$('#backupDialog').open||e.target.matches('input,select,summary,textarea')||e.altKey||e.ctrlKey||e.metaKey)return;
   idleAt=performance.now();
   if(e.repeat)return;
+  if(markMode) {
+    if(e.key==='Escape') {e.preventDefault();switchMarkMode(false);}
+    return;
+  }
   if(e.key==='Escape'&&(session||quiz)) {navigate(view,detail);return;}
   if(!activeCard())return;
   if((e.key==='ArrowLeft'||e.key==='ArrowRight')&&session.answer){
     e.preventDefault();rateCard(e.key==='ArrowRight'?'known':'again');
   } else if(e.key==='ArrowUp'&&!session.answer) {e.preventDefault();reveal();}
 });
-document.addEventListener('pointerdown',()=>{idleAt=performance.now();},{passive:true});
+document.addEventListener('selectionchange',()=>{
+  const saved=captureMarkSelection();
+  if(saved) markSelection=saved;
+  else if(markMode&&!window.getSelection()?.isCollapsed) markSelection=null;
+});
+document.addEventListener('pointerdown',e=>{
+  idleAt=performance.now();
+  if(!markMode) return;
+  if(e.target.closest('[data-mark-color]')) {
+    markSelection=captureMarkSelection()||markSelection;
+    if(e.pointerType==='mouse') e.preventDefault();
+  } else if(!e.target.closest('.markbar')) markSelection=null;
+});
 document.addEventListener('scroll',()=>{idleAt=performance.now();},{passive:true});
 function remainingText(s) {
   const remaining=Math.ceil(Math.max(0,s.limit-s.elapsed));
